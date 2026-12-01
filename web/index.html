@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Pronostici Calcio</title>
+<meta name="theme-color" content="#0f172a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Pronostici">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icona.svg" type="image/svg+xml">
+<link rel="stylesheet" href="stile.css">
+</head>
+<body>
+<header class="testata">
+  <div class="marchio">
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 7l4 3-1.5 4.5h-5L8 10z" fill="currentColor"/></svg>
+    <span>Pronostici</span>
+  </div>
+  <nav class="schede" id="schede">
+    <button data-vista="partite" class="attiva">Partite</button>
+    <button data-vista="migliori">Migliori</button>
+    <button data-vista="affidabilita">Affidabilità</button>
+    <button data-vista="info">Info</button>
+  </nav>
+  <button class="btn-agg" id="btnAggiorna" title="Aggiorna dati">
+    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <span id="statoAgg">…</span>
+  </button>
+</header>
+
+<main id="contenuto">
+  <section id="vista-partite" class="vista attiva">
+    <div class="barra-giorni" id="giorni"></div>
+    <div class="filtri">
+      <div class="chips" id="filtroComp"></div>
+      <div class="riga-filtri">
+        <input type="search" id="cerca" placeholder="Cerca squadra…" autocomplete="off">
+        <label class="sel">Pronostico con quota ≥
+          <select id="quotaMinPartite"></select>
+        </label>
+      </div>
+    </div>
+    <div id="listaPartite"></div>
+  </section>
+
+  <section id="vista-migliori" class="vista">
+    <div class="barra-giorni" id="giorniMigliori"></div>
+    <div class="filtri">
+      <div class="chips" id="filtroCompMigliori"></div>
+      <div class="chips" id="filtroGruppi"></div>
+      <div class="riga-filtri">
+        <label class="sel">Quota equa ≥ <select id="quotaMinMigliori"></select></label>
+        <label class="spunta"><input type="checkbox" id="unoPerPartita" checked> uno per partita</label>
+      </div>
+    </div>
+    <div id="valueBet"></div>
+    <div id="listaMigliori"></div>
+  </section>
+
+  <section id="vista-affidabilita" class="vista"><div id="affidabilita"></div></section>
+  <section id="vista-info" class="vista"><div id="info"></div></section>
+</main>
+
+<div class="pannello" id="pannello" hidden>
+  <div class="pannello-sfondo" data-chiudi></div>
+  <article class="pannello-corpo" role="dialog" aria-modal="true">
+    <div id="dettaglio"></div>
+  </article>
+</div>
+
+<div class="avviso-toast" id="toast" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

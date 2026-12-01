@@ -1,0 +1,69 @@
+name: Aggiorna pronostici
+
+on:
+  schedule:
+    - cron: "17 */3 * * *"   # ogni 3 ore (orario UTC)
+  workflow_dispatch:          # pulsante "Run workflow" per aggiornare a mano
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+  actions: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Archivio partite già scaricate: evita di riscaricare tutta la stagione a ogni giro
+      - name: Ripristina archivio dati
+        uses: actions/cache@v4
+        with:
+          path: |
+            data/cache
+            data/affidabilita.json
+          key: dati-${{ github.run_id }}
+          restore-keys: dati-
+
+      - name: Scarica dati e calcola pronostici
+        run: python aggiorna.py
+
+      - name: Prepara il sito
+        run: |
+          mkdir -p _site/data
+          cp -r web/* _site/
+          cp data/pronostici.json data/affidabilita.json data/stato.json _site/data/
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      # GitHub sospende i workflow pianificati dopo 60 giorni senza attività: così restano attivi
+      - name: Mantieni attivo l'aggiornamento automatico
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/aggiorna.yml/enable" || true
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
