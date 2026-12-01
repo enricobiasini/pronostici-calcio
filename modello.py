@@ -1,17 +1,19 @@
 """Modello statistico: forza attacco/difesa per ogni statistica e probabilità dei mercati.
 
 Per ogni statistica (gol, corner, cartellini, tiri, tiri in porta, parate, falli):
-    valore atteso casa   = media_casa   * coppa * attacco_casa   * difesa_ospite
-    valore atteso ospite = media_ospite * coppa * attacco_ospite * difesa_casa
-I parametri si stimano su tutte le partite (con peso che cala col tempo) e vengono
-"ristretti" verso la media del campionato quando i dati sono pochi.
-Gol: Poisson con correzione Dixon-Coles per i punteggi bassi.
-Altre statistiche: Binomiale Negativa (tiene conto della variabilità extra).
+    atteso casa   = media_casa   * coppa * arbitro * attacco_casa * fattore_casa_att * difesa_ospite * forme
+    atteso ospite = media_ospite * coppa * arbitro * attacco_ospite * difesa_casa * fattore_casa_dif * forme
+- attacco/difesa: livello della squadra (partite recenti pesano di più), ristretto verso la
+  media del suo campionato quando i dati sono pochi;
+- fattore casa: quanto la squadra rende in casa in più/meno del normale vantaggio casalingo;
+- forma: quanto la squadra sta facendo meglio/peggio del suo livello nelle ultime settimane;
+- arbitro: quanto l'arbitro tende a fischiare/ammonire più o meno della media.
+Ogni fattore ha un "prior" (partite virtuali neutre) tarato con la verifica a posteriori.
+Gol: Poisson con correzione Dixon-Coles. Altre statistiche: Binomiale Negativa.
 """
 from __future__ import annotations
 
 import math
-from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 import config
@@ -61,11 +63,22 @@ def pmf_negbin(media: float, inv_r: float, n: int) -> list[float]:
     if inv_r < 1e-4:
         return pmf_poisson(media, n)
     r = 1.0 / inv_r
-    q = media / (r + media)  # prob. "successo"
+    q = media / (r + media)
     p = [math.exp(r * math.log(1 - q))]
     for k in range(1, n + 1):
         p.append(p[-1] * (k - 1 + r) / k * q)
     return p
+
+
+def log_pmf(x: float, media: float, inv_r: float) -> float:
+    """Log-probabilità di osservare x (intero) con media e dispersione date."""
+    x = int(round(x))
+    media = max(media, 1e-6)
+    if inv_r < 1e-4:
+        return x * math.log(media) - media - math.lgamma(x + 1)
+    r = 1.0 / inv_r
+    return (math.lgamma(x + r) - math.lgamma(r) - math.lgamma(x + 1)
+            + r * math.log(r / (r + media)) + x * math.log(media / (r + media)))
 
 
 def convoluzione(a: list[float], b: list[float]) -> list[float]:
@@ -95,87 +108,156 @@ class Parametri:
         self.muH = self.muA = 1.0
         self.att: dict[str, float] = {}
         self.dif: dict[str, float] = {}
+        self.casa_att: dict[str, float] = {}
+        self.casa_dif: dict[str, float] = {}
+        self.forma_att: dict[str, float] = {}
+        self.forma_dif: dict[str, float] = {}
         self.peso: dict[str, float] = {}
         self.coppa: dict[str, float] = {}
+        self.arbitro: dict[str, float] = {}
         self.lega_att: dict[str, float] = {}
         self.lega_dif: dict[str, float] = {}
         self.inv_r = 0.0
 
-    def attesi(self, casa: str, ospite: str, comp: str, lega_casa: str | None, lega_ospite: str | None, neutro=False):
+    def attesi(self, casa, ospite, comp, lega_casa=None, lega_ospite=None, neutro=False, arbitro=None, forma=True):
         m = self.coppa.get(comp, 1.0)
+        if arbitro:
+            m *= self.arbitro.get(arbitro, 1.0)
         ac = self.att.get(casa, self.lega_att.get(lega_casa, 1.0))
         dc = self.dif.get(casa, self.lega_dif.get(lega_casa, 1.0))
         ao = self.att.get(ospite, self.lega_att.get(lega_ospite, 1.0))
         do = self.dif.get(ospite, self.lega_dif.get(lega_ospite, 1.0))
-        muH, muA = (self.muH, self.muA)
         if neutro:
             muH = muA = (self.muH + self.muA) / 2
-        return muH * m * ac * do, muA * m * ao * dc
+            hA = hD = 1.0
+        else:
+            muH, muA = self.muH, self.muA
+            hA = self.casa_att.get(casa, 1.0)
+            hD = self.casa_dif.get(casa, 1.0)
+        eh = muH * m * ac * hA * do
+        ea = muA * m * ao * dc * hD
+        if forma:
+            eh *= self.forma_att.get(casa, 1.0) * self.forma_dif.get(ospite, 1.0)
+            ea *= self.forma_att.get(ospite, 1.0) * self.forma_dif.get(casa, 1.0)
+        return eh, ea
 
 
-def stima(righe, lega_di: dict[str, str], emivita: float, k: float, iterazioni: int = 40) -> Parametri:
-    """righe: lista di (giorni_fa, comp, casa, ospite, x_casa, x_ospite)."""
+def stima(righe, lega_di: dict[str, str], cfg: dict, iterazioni: int = 40) -> Parametri:
+    """righe: lista di (giorni_fa, comp, casa, ospite, x_casa, x_ospite, arbitro|None).
+    cfg: emivita, k_squadra e (facoltativi) k_casa, k_arbitro, k_forma, forma_emivita.
+    I k sono in "partite virtuali neutre": più sono alti, più il fattore resta vicino alla media."""
+    emivita = cfg["emivita"]
+    k_casa = cfg.get("k_casa")
+    k_arb = cfg.get("k_arbitro")
+    k_forma = cfg.get("k_forma")
+
     squadre = sorted({r[2] for r in righe} | {r[3] for r in righe})
     idx = {t: i for i, t in enumerate(squadre)}
     leghe = sorted({lega_di.get(t, "?") for t in squadre})
     lidx = {l: i for i, l in enumerate(leghe)}
     lega = [lidx[lega_di.get(t, "?")] for t in squadre]
     cidx = {c: i for i, c in enumerate(CUP_LIST)}
-    nt, nl, nc = len(squadre), len(leghe), len(CUP_LIST)
+    arbitri = sorted({r[6] for r in righe if r[6]}) if k_arb else []
+    aidx = {a: i for i, a in enumerate(arbitri)}
+    nt, nl, nc, na = len(squadre), len(leghe), len(CUP_LIST), len(arbitri)
 
     R = []
-    for gg, comp, h, a, xh, xa in righe:
+    sw = sx = 0.0
+    for gg, comp, h, a, xh, xa, arb in righe:
         w = 0.5 ** (gg / emivita)
-        R.append((w, cidx.get(comp, -1), idx[h], idx[a], xh, xa))
+        R.append((w, cidx.get(comp, -1), idx[h], idx[a], xh, xa, aidx.get(arb, -1) if arb else -1, gg))
+        sw += w
+        sx += w * (xh + xa)
+    sw = sw or 1.0
+    media_squadra = max(sx / (2 * sw), 0.05)  # valore medio per squadra e partita
+    K = cfg["k_squadra"] * media_squadra
+    KH = k_casa * media_squadra if k_casa else None
+    KA = k_arb * 2 * media_squadra if k_arb else None
+    KC = 20 * 2 * media_squadra
+    KL = 3.0
 
     att = [1.0] * nt
     dif = [1.0] * nt
+    hA = [1.0] * nt
+    hD = [1.0] * nt
     A = [1.0] * nl
     D = [1.0] * nl
     cup = [1.0] * nc
-    sw = sum(r[0] for r in R) or 1.0
+    ref = [1.0] * na
     muH = sum(r[0] * r[4] for r in R) / sw or 0.01
     muA = sum(r[0] * r[5] for r in R) / sw or 0.01
-    KC, KL = 10.0, 3.0
+
+    def molt(c, ai):
+        return (cup[c] if c >= 0 else 1.0) * (ref[ai] if ai >= 0 else 1.0)
 
     for _ in range(iterazioni):
         # attacco
         num = [0.0] * nt
         den = [0.0] * nt
-        for w, c, h, a, xh, xa in R:
-            m = cup[c] if c >= 0 else 1.0
+        for w, c, h, a, xh, xa, ai, gg in R:
+            m = molt(c, ai)
             num[h] += w * xh
-            den[h] += w * muH * m * dif[a]
+            den[h] += w * muH * m * hA[h] * dif[a]
             num[a] += w * xa
-            den[a] += w * muA * m * dif[h]
+            den[a] += w * muA * m * dif[h] * hD[h]
         for t in range(nt):
-            att[t] = (num[t] + k * A[lega[t]]) / (den[t] + k)
-        # difesa + coppe + medie
+            att[t] = (num[t] + K * A[lega[t]]) / (den[t] + K)
+        # fattore casa in attacco
+        if KH:
+            num = [0.0] * nt
+            den = [0.0] * nt
+            for w, c, h, a, xh, xa, ai, gg in R:
+                num[h] += w * xh
+                den[h] += w * muH * molt(c, ai) * att[h] * dif[a]
+            for t in range(nt):
+                hA[t] = (num[t] + KH) / (den[t] + KH)
+        # difesa
         num = [0.0] * nt
         den = [0.0] * nt
+        for w, c, h, a, xh, xa, ai, gg in R:
+            m = molt(c, ai)
+            num[a] += w * xh
+            den[a] += w * muH * m * att[h] * hA[h]
+            num[h] += w * xa
+            den[h] += w * muA * m * att[a] * hD[h]
+        for t in range(nt):
+            dif[t] = (num[t] + K * D[lega[t]]) / (den[t] + K)
+        # fattore casa in difesa
+        if KH:
+            num = [0.0] * nt
+            den = [0.0] * nt
+            for w, c, h, a, xh, xa, ai, gg in R:
+                num[h] += w * xa
+                den[h] += w * muA * molt(c, ai) * att[a] * dif[h]
+            for t in range(nt):
+                hD[t] = (num[t] + KH) / (den[t] + KH)
+        # coppe, arbitri, medie generali
         cn = [0.0] * nc
         cd = [0.0] * nc
+        rn = [0.0] * na
+        rd = [0.0] * na
         nH = dH = nA = dA = 0.0
-        for w, c, h, a, xh, xa in R:
-            m = cup[c] if c >= 0 else 1.0
-            num[a] += w * xh
-            den[a] += w * muH * m * att[h]
-            num[h] += w * xa
-            den[h] += w * muA * m * att[a]
-            eh = att[h] * dif[a]
-            ea = att[a] * dif[h]
+        for w, c, h, a, xh, xa, ai, gg in R:
+            eh = att[h] * hA[h] * dif[a]
+            ea = att[a] * dif[h] * hD[h]
+            base = muH * eh + muA * ea
+            cm = cup[c] if c >= 0 else 1.0
+            rm = ref[ai] if ai >= 0 else 1.0
             if c >= 0:
                 cn[c] += w * (xh + xa)
-                cd[c] += w * (muH * eh + muA * ea)
+                cd[c] += w * base * rm
+            if ai >= 0:
+                rn[ai] += w * (xh + xa)
+                rd[ai] += w * base * cm
             nH += w * xh
-            dH += w * m * eh
+            dH += w * cm * rm * eh
             nA += w * xa
-            dA += w * m * ea
-        for t in range(nt):
-            dif[t] = (num[t] + k * D[lega[t]]) / (den[t] + k)
+            dA += w * cm * rm * ea
         for c in range(nc):
             if cd[c] > 0:
                 cup[c] = (cn[c] + KC) / (cd[c] + KC)
+        for i in range(na):
+            ref[i] = (rn[i] + KA) / (rd[i] + KA)
         muH = nH / dH if dH > 0 else muH
         muA = nA / dA if dA > 0 else muA
         # medie di campionato (ristrette verso 1)
@@ -188,7 +270,7 @@ def stima(righe, lega_di: dict[str, str], emivita: float, k: float, iterazioni: 
             cnt[lega[t]] += 1
         A = [(sa[i] + KL) / (cnt[i] + KL) for i in range(nl)]
         D = [(sd[i] + KL) / (cnt[i] + KL) for i in range(nl)]
-        # normalizzazione (media attacco = media difesa = 1)
+        # normalizzazioni: medie dei fattori = 1 (la scala finisce nelle medie generali)
         ga = sum(att) / nt
         gd = sum(dif) / nt
         att = [x / ga for x in att]
@@ -197,24 +279,73 @@ def stima(righe, lega_di: dict[str, str], emivita: float, k: float, iterazioni: 
         D = [x / gd for x in D]
         muH *= ga * gd
         muA *= ga * gd
+        if KH:
+            gh = sum(hA) / nt
+            gk = sum(hD) / nt
+            hA = [x / gh for x in hA]
+            hD = [x / gk for x in hD]
+            muH *= gh
+            muA *= gk
+        if na:
+            sr = swr = 0.0
+            for w, c, h, a, xh, xa, ai, gg in R:
+                if ai >= 0:
+                    sr += w * ref[ai]
+                    swr += w
+            g = sr / swr if swr else 1.0
+            ref = [x / g for x in ref]
+            muH *= g
+            muA *= g
+
+    def atteso(w, c, h, a, ai):
+        m = molt(c, ai)
+        return muH * m * att[h] * hA[h] * dif[a], muA * m * att[a] * dif[h] * hD[h]
 
     P = Parametri()
     P.muH, P.muA = muH, muA
     peso = [0.0] * nt
-    for w, c, h, a, xh, xa in R:
-        peso[h] += w
-        peso[a] += w
+    for r in R:
+        peso[r[2]] += r[0]
+        peso[r[3]] += r[0]
     for t, i in idx.items():
         P.att[t], P.dif[t], P.peso[t] = att[i], dif[i], peso[i]
+        if KH:
+            P.casa_att[t], P.casa_dif[t] = hA[i], hD[i]
     P.coppa = {c: cup[i] for c, i in cidx.items()}
+    P.arbitro = {a: ref[i] for a, i in aidx.items()}
     P.lega_att = {l: A[i] for l, i in lidx.items()}
     P.lega_dif = {l: D[i] for l, i in lidx.items()}
 
+    # forma: rendimento delle ultime settimane rispetto al livello stimato
+    if k_forma:
+        emi_f = cfg.get("forma_emivita", 28)
+        KF = k_forma * media_squadra
+        nAf = [0.0] * nt
+        dAf = [0.0] * nt
+        nDf = [0.0] * nt
+        dDf = [0.0] * nt
+        for w, c, h, a, xh, xa, ai, gg in R:
+            if gg > 4 * emi_f:
+                continue
+            wf = 0.5 ** (gg / emi_f)
+            eh, ea = atteso(w, c, h, a, ai)
+            nAf[h] += wf * xh
+            dAf[h] += wf * eh
+            nDf[a] += wf * xh
+            dDf[a] += wf * eh
+            nAf[a] += wf * xa
+            dAf[a] += wf * ea
+            nDf[h] += wf * xa
+            dDf[h] += wf * ea
+        for t, i in idx.items():
+            P.forma_att[t] = (nAf[i] + KF) / (dAf[i] + KF)
+            P.forma_dif[t] = (nDf[i] + KF) / (dDf[i] + KF)
+
     # dispersione (Binomiale Negativa) col metodo dei momenti
     s1 = s2 = 0.0
-    for w, c, h, a, xh, xa in R:
-        m = cup[c] if c >= 0 else 1.0
-        for x, e in ((xh, muH * m * att[h] * dif[a]), (xa, muA * m * att[a] * dif[h])):
+    for w, c, h, a, xh, xa, ai, gg in R:
+        eh, ea = atteso(w, c, h, a, ai)
+        for x, e in ((xh, eh), (xa, ea)):
             s1 += w * ((x - e) ** 2 - e)
             s2 += w * e * e
     P.inv_r = max(0.0, s1 / s2) if s2 > 0 else 0.0
@@ -224,11 +355,14 @@ def stima(righe, lega_di: dict[str, str], emivita: float, k: float, iterazioni: 
 # ---------------------------------------------------------------- modello completo
 
 class Modello:
-    def __init__(self, partite: list[dict], cutoff: datetime):
+    def __init__(self, partite: list[dict], cutoff: datetime, stats: list[str] | None = None,
+                 cfg: dict[str, dict] | None = None, giocate: list[dict] | None = None):
         self.cutoff = cutoff
-        giocate = [p for p in partite
-                   if p["stato"] == "finita" and not p.get("tempi_suppl") and "stat_casa" in p
-                   and parse_data(p["data"]) < cutoff]
+        self.cfg = {s: {**c, **((cfg or {}).get(s, {}))} for s, c in config.STATISTICHE.items()}
+        if giocate is None:
+            giocate = [p for p in partite
+                       if p["stato"] == "finita" and not p.get("tempi_suppl") and "stat_casa" in p
+                       and parse_data(p["data"]) < cutoff]
         self.giocate = giocate
 
         # campionato di appartenenza = ultimo campionato nazionale giocato
@@ -238,29 +372,40 @@ class Modello:
                 self.lega_di[p["casa"]["id"]] = p["comp"]
                 self.lega_di[p["ospite"]["id"]] = p["comp"]
 
+        da_stimare = list(stats or STATS)
+        if "gol" in da_stimare and "tiri_porta" not in da_stimare:
+            da_stimare.append("tiri_porta")
         self.par: dict[str, Parametri] = {}
-        for s, cfg in config.STATISTICHE.items():
+        for s in da_stimare:
             righe = []
             for p in giocate:
                 xh, xa = p["stat_casa"].get(s), p["stat_ospite"].get(s)
                 if xh is None or xa is None:
                     continue
                 gg = (cutoff - parse_data(p["data"])).total_seconds() / 86400
-                righe.append((gg, p["comp"], p["casa"]["id"], p["ospite"]["id"], xh, xa))
-            self.par[s] = stima(righe, self.lega_di, cfg["emivita"], cfg["k_squadra"])
+                righe.append((gg, p["comp"], p["casa"]["id"], p["ospite"]["id"], xh, xa, p.get("arbitro")))
+            self.par[s] = stima(righe, self.lega_di, self.cfg[s])
 
-        # conversione tiri in porta -> gol (per stabilizzare il modello gol)
-        g, t = self.par["gol"], self.par["tiri_porta"]
-        self.conv_casa = g.muH / t.muH
-        self.conv_ospite = g.muA / t.muA
-        self.rho = self._stima_rho()
+        self.rho = 0.0
+        if "gol" in self.par:
+            g, t = self.par["gol"], self.par["tiri_porta"]
+            self.conv_casa = g.muH / t.muH
+            self.conv_ospite = g.muA / t.muA
+            self.rho = self._stima_rho()
+
+    def attesi(self, s: str, p: dict, arbitro=None, forma=True):
+        casa, ospite = p["casa"]["id"], p["ospite"]["id"]
+        lc, lo = self.lega_di.get(casa), self.lega_di.get(ospite)
+        if s == "gol":
+            return self.gol_attesi(casa, ospite, p["comp"], p.get("neutro", False))
+        return self.par[s].attesi(casa, ospite, p["comp"], lc, lo, p.get("neutro", False), arbitro, forma)
 
     # -- gol attesi (miscela gol + tiri in porta)
     def gol_attesi(self, casa, ospite, comp, neutro=False):
         lc, lo = self.lega_di.get(casa), self.lega_di.get(ospite)
         gh, ga = self.par["gol"].attesi(casa, ospite, comp, lc, lo, neutro)
         th, ta = self.par["tiri_porta"].attesi(casa, ospite, comp, lc, lo, neutro)
-        b = config.PESO_TIRI_PORTA_SU_GOL
+        b = self.cfg["gol"].get("peso_tiri_porta", 0.0)
         return (1 - b) * gh + b * th * self.conv_casa, (1 - b) * ga + b * ta * self.conv_ospite
 
     def _stima_rho(self) -> float:
@@ -292,31 +437,45 @@ class Modello:
         return [[v / tot for v in riga] for riga in M]
 
     # -- previsione completa di una partita
-    def prevedi(self, p: dict) -> dict:
-        casa, ospite, comp = p["casa"]["id"], p["ospite"]["id"], p["comp"]
-        neutro = p.get("neutro", False)
-        lc, lo = self.lega_di.get(casa), self.lega_di.get(ospite)
+    def prevedi(self, p: dict, arbitro: str | None = None) -> dict:
+        arbitro = arbitro or p.get("arbitro")
         mercati: list[list] = []
         attesi = {}
+        base_arbitro = {}
 
-        lh, la = self.gol_attesi(casa, ospite, comp, neutro)
-        attesi["gol"] = [round(lh, 2), round(la, 2)]
+        lh, la = self.attesi("gol", p)
+        attesi["gol"] = [round(lh, 3), round(la, 3)]
         mercati += mercati_gol(self.matrice_gol(lh, la))
 
         for s in STATS:
             if s == "gol":
                 continue
             P = self.par[s]
-            eh, ea = P.attesi(casa, ospite, comp, lc, lo, neutro)
-            attesi[s] = [round(eh, 2), round(ea, 2)]
+            eh, ea = self.attesi(s, p, arbitro)
+            attesi[s] = [round(eh, 3), round(ea, 3)]
+            if P.arbitro:  # statistica che dipende dall'arbitro: valori senza arbitro per il ricalcolo nell'app
+                bh, ba = self.attesi(s, p, None)
+                base_arbitro[s] = [round(bh, 3), round(ba, 3)]
             mercati += mercati_statistica(s, eh, ea, P.inv_r)
 
         avvisi = []
-        for lato, t in (("casa", casa), ("ospite", ospite)):
+        for lato, t in (("casa", p["casa"]["id"]), ("ospite", p["ospite"]["id"])):
             peso = self.par["gol"].peso.get(t, 0.0)
             if peso < 4:
                 avvisi.append(f"Pochi dati recenti su {p[lato]['nome']}: stime meno affidabili.")
-        return {"attesi": attesi, "mercati": mercati, "avvisi": avvisi}
+
+        g = self.par["gol"]
+        c_id, o_id = p["casa"]["id"], p["ospite"]["id"]
+        fattori = {
+            "casa_att": round(g.casa_att.get(c_id, 1.0), 3),
+            "casa_dif": round(g.casa_dif.get(c_id, 1.0), 3),
+            "forma": {
+                "casa": [round(g.forma_att.get(c_id, 1.0), 3), round(g.forma_dif.get(c_id, 1.0), 3)],
+                "ospite": [round(g.forma_att.get(o_id, 1.0), 3), round(g.forma_dif.get(o_id, 1.0), 3)],
+            },
+        }
+        return {"attesi": attesi, "mercati": mercati, "avvisi": avvisi, "arbitro": arbitro,
+                "base_arbitro": base_arbitro, "fattori": fattori}
 
 
 def _tau(x, y, lh, la, rho):
@@ -383,7 +542,6 @@ def mercati_gol(M) -> list[list]:
     for pr, i, j in esatti:
         out.append([f"CS:{i}-{j}", "Gol", "Risultato esatto", f"{i}-{j}", pr])
 
-    # Combo esito + gol
     def esito_ok(e, i, j):
         return {"1": i > j, "X": i == j, "2": i < j, "1X": i >= j, "X2": i <= j, "12": i != j}[e]
 
@@ -424,7 +582,6 @@ def mercati_statistica(s: str, eh: float, ea: float, inv_r: float) -> list[list]
             po = p_over(dist, linea)
             out.append([f"S:{s}:{chiave}:O:{_fmt(linea)}", nome, lato, f"{lato} Over {_fmt(linea)}", po])
             out.append([f"S:{s}:{chiave}:U:{_fmt(linea)}", nome, lato, f"{lato} Under {_fmt(linea)}", 1 - po])
-    # 1X2 della statistica (chi ne fa di più)
     p1 = px = 0.0
     cum_a = 0.0
     for i, x in enumerate(ph):

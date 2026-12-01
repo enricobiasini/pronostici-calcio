@@ -27,8 +27,49 @@ def gruppo_di(chiave: str) -> str:
     return "Gol"
 
 
+def _medie(lista) -> dict:
+    medie = {}
+    for s in config.STATISTICHE:
+        vals = [(x[4].get(s), x[5].get(s)) for x in lista[:10] if x[4].get(s) is not None and x[5].get(s) is not None]
+        if vals:
+            medie[s] = [round(sum(v[0] for v in vals) / len(vals), 2), round(sum(v[1] for v in vals) / len(vals), 2), len(vals)]
+    return medie
+
+
+def _info_arbitri(M: modello.Modello) -> dict:
+    """Statistiche di ogni arbitro presente nei dati e suo effetto stimato dal modello."""
+    raccolti = defaultdict(lambda: {"n": 0, "cart": 0.0, "n_cart": 0, "falli": 0.0, "n_falli": 0, "comp": set(), "ultima": ""})
+    for p in M.giocate:
+        a = p.get("arbitro")
+        if not a:
+            continue
+        r = raccolti[a]
+        r["n"] += 1
+        r["comp"].add(p["comp"])
+        r["ultima"] = max(r["ultima"], p["data"][:10])
+        sc, so = p["stat_casa"], p["stat_ospite"]
+        if sc.get("cartellini") is not None and so.get("cartellini") is not None:
+            r["cart"] += sc["cartellini"] + so["cartellini"]
+            r["n_cart"] += 1
+        if sc.get("falli") is not None and so.get("falli") is not None:
+            r["falli"] += sc["falli"] + so["falli"]
+            r["n_falli"] += 1
+    out = {}
+    for a, r in raccolti.items():
+        fattori = {s: round(P.arbitro[a], 3) for s, P in M.par.items() if a in P.arbitro}
+        out[a] = {
+            "n": r["n"],
+            "comp": sorted(r["comp"]),
+            "ultima": r["ultima"],
+            "cart": round(r["cart"] / r["n_cart"], 2) if r["n_cart"] else None,
+            "falli": round(r["falli"] / r["n_falli"], 2) if r["n_falli"] else None,
+            "f": fattori,
+        }
+    return out
+
+
 def _info_squadre(partite: list[dict], ids: set[str]) -> dict:
-    """Anagrafica, forma recente e medie delle ultime 10 partite per le squadre richieste."""
+    """Anagrafica, forma recente e medie delle ultime 10 partite (totali, in casa, in trasferta)."""
     storico = defaultdict(list)
     anagrafica = {}
     for p in partite:
@@ -50,12 +91,10 @@ def _info_squadre(partite: list[dict], ids: set[str]) -> dict:
         for data, p, lato, altro, s_pro, s_contro in st[:6]:
             forma.append([data, p["comp"], p[altro]["corto"], "C" if lato == "casa" else "T",
                           int(s_pro["gol"] or 0), int(s_contro["gol"] or 0)])
-        medie = {}
-        for s in config.STATISTICHE:
-            vals = [(x[4].get(s), x[5].get(s)) for x in st[:10] if x[4].get(s) is not None and x[5].get(s) is not None]
-            if vals:
-                medie[s] = [round(sum(v[0] for v in vals) / len(vals), 2), round(sum(v[1] for v in vals) / len(vals), 2), len(vals)]
-        out[tid] = {"n": t["nome"], "c": t["corto"], "s": t["sigla"], "l": t["logo"], "forma": forma, "medie": medie}
+        out[tid] = {"n": t["nome"], "c": t["corto"], "s": t["sigla"], "l": t["logo"], "forma": forma,
+                    "medie": _medie(st),
+                    "medie_casa": _medie([x for x in st if x[2] == "casa"]),
+                    "medie_trasf": _medie([x for x in st if x[2] == "ospite"])}
     return out
 
 
@@ -76,8 +115,12 @@ def genera_pronostici(partite: list[dict], ora: datetime) -> dict:
             "id": p["id"], "comp": p["comp"], "data": p["data"], "stato": p["stato"],
             "casa": p["casa"]["id"], "ospite": p["ospite"]["id"],
             "att": prev["attesi"], "m": [[k, pr] for k, g, s, l, pr in prev["mercati"]],
-            "avv": prev["avvisi"],
+            "avv": prev["avvisi"], "fat": prev["fattori"],
         }
+        if prev["base_arbitro"]:
+            r["ab"] = prev["base_arbitro"]  # valori senza arbitro: l'app li ricalcola con l'arbitro scelto
+        if prev["arbitro"]:
+            r["arb"] = prev["arbitro"]
         if p.get("gol_casa") is not None:
             r["gc"], r["go"] = int(p["gol_casa"]), int(p["gol_ospite"])
         if p["stato"] == "finita" and "stat_casa" in p:
@@ -97,9 +140,12 @@ def genera_pronostici(partite: list[dict], ora: datetime) -> dict:
         "statistiche": {k: v["nome"] for k, v in config.STATISTICHE.items()},
         "modello": {
             "rho": M.rho,
-            "dispersione": {s: round(P.inv_r, 4) for s, P in M.par.items()},
+            "dispersione": {s: round(P.inv_r, 5) for s, P in M.par.items()},
             "partite_usate": len(M.giocate),
+            "fattori_usati": {s: {"casa": bool(c.get("k_casa")), "forma": bool(c.get("k_forma")), "arbitro": bool(c.get("k_arbitro"))}
+                              for s, c in M.cfg.items()},
         },
+        "arbitri": _info_arbitri(M),
         "squadre": _info_squadre(partite, ids),
         "partite": lista,
     }
@@ -219,6 +265,8 @@ def esegui(log=print, verifica: bool | None = None, scarica: bool = True) -> Non
     if scarica:
         log("Scarico i dati aggiornati...")
         raccolta.aggiorna_cache(log=log)
+        raccolta.aggiorna_arbitri(raccolta.carica_partite(), log=log)
+        raccolta.aggiorna_parate(raccolta.carica_partite(), log=log)
     partite = raccolta.carica_partite()
     log(f"{len(partite)} partite in archivio. Calcolo i pronostici...")
     pron = genera_pronostici(partite, ora)

@@ -124,7 +124,16 @@ def salva_quota(chiave: str, valori: dict) -> dict:
                     if not (1.0 < v < 1000):
                         raise ValueError("quota non valida")
                     voce[book] = round(v, 2)
-        if voce.get("sisal") or voce.get("eplay"):
+        if "arbitro" in valori:  # arbitro scelto a mano per la partita
+            a = valori["arbitro"]
+            if not a:
+                voce.pop("arbitro", None)
+            else:
+                a = str(a).strip()
+                if len(a) > 80:
+                    raise ValueError("nome arbitro troppo lungo")
+                voce["arbitro"] = a
+        if voce.get("sisal") or voce.get("eplay") or voce.get("arbitro"):
             voce["t"] = datetime.now(timezone.utc).isoformat()
             q[chiave] = voce
         else:

@@ -135,6 +135,86 @@ async function salvaQuota(chiave, book, valore) {
   LS.set('quote', S.quote);
 }
 
+/* ================================================================ arbitro: ricalcolo cartellini/falli */
+function pmfNB(media, invR, n) {
+  const out = new Array(n + 1).fill(0);
+  if (media <= 0) { out[0] = 1; return out; }
+  if (invR < 1e-4) {
+    out[0] = Math.exp(-media);
+    for (let k = 1; k <= n; k++) out[k] = out[k - 1] * media / k;
+    return out;
+  }
+  const r = 1 / invR, q = media / (r + media);
+  out[0] = Math.exp(r * Math.log(1 - q));
+  for (let k = 1; k <= n; k++) out[k] = out[k - 1] * (k - 1 + r) / k * q;
+  return out;
+}
+const nMax = (m, inv) => Math.floor(m + 9 * Math.sqrt(m + m * m * inv) + 8);
+function convoluzione(a, b) {
+  const out = new Array(a.length + b.length - 1).fill(0);
+  a.forEach((x, i) => { if (x > 1e-12) b.forEach((y, j) => { out[i + j] += x * y; }); });
+  return out;
+}
+function pOver(pmf, linea) {
+  let s = 0;
+  for (let i = Math.floor(linea) + 1; i < pmf.length; i++) s += pmf[i];
+  return Math.min(1, Math.max(0, s));
+}
+function unoIcsDue(ph, pa) {
+  let p1 = 0, px = 0, cum = 0;
+  for (let i = 0; i < ph.length; i++) {
+    if (i < pa.length) px += ph[i] * pa[i];
+    p1 += ph[i] * cum;
+    cum += i < pa.length ? pa[i] : 0;
+  }
+  return { 1: p1, X: px, 2: 1 - p1 - px };
+}
+
+const chiaveArbitro = id => `${id}|ARB`;
+function arbitroScelto(p) { return S.quote[chiaveArbitro(p.id)]?.arbitro || null; }
+function arbitroPartita(p) { return arbitroScelto(p) || p.arb || null; }
+
+// Ricalcola valori attesi e probabilità delle statistiche che dipendono dall'arbitro
+function applicaArbitro(p) {
+  if (!p.ab) return;
+  const nome = arbitroPartita(p);
+  const info = nome ? S.dati.arbitri?.[nome] : null;
+  const disp = S.dati.modello.dispersione || {};
+  for (const [s, [bh, ba]] of Object.entries(p.ab)) {
+    const f = info?.f?.[s] ?? 1;
+    const eh = bh * f, ea = ba * f, inv = disp[s] || 0;
+    p.att[s] = [eh, ea];
+    const ph = pmfNB(eh, inv, nMax(eh, inv)), pa = pmfNB(ea, inv, nMax(ea, inv));
+    const tot = convoluzione(ph, pa), x = unoIcsDue(ph, pa);
+    for (const voce of p.m) {
+      if (!voce[0].startsWith(`S:${s}:`)) continue;
+      const q = voce[0].split(':');
+      let pr;
+      if (q[2] === 'X') pr = x[q[3]];
+      else {
+        const po = pOver(q[2] === 'T' ? tot : q[2] === 'C' ? ph : pa, parseFloat(q[4]));
+        pr = q[3] === 'O' ? po : 1 - po;
+      }
+      voce[1] = Math.round(Math.min(1, Math.max(0, pr)) * 1e4) / 1e4;
+    }
+  }
+}
+function applicaArbitri() { for (const p of S.dati.partite) applicaArbitro(p); }
+
+async function salvaArbitro(p, nome) {
+  const chiave = chiaveArbitro(p.id);
+  if (nome) S.quote[chiave] = { arbitro: nome, t: new Date().toISOString() }; else delete S.quote[chiave];
+  applicaArbitro(p);
+  if (!S.statico && S.quoteServer) {
+    try {
+      const r = await fetch('api/quote', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chiave, arbitro: nome || null }) });
+      if (!r.ok) throw new Error();
+      return;
+    } catch { S.quoteServer = false; }
+  }
+  LS.set('quote', S.quote);
+}
+
 /* ================================================================ caricamento */
 async function caricaDati(versione) {
   const v = versione ? '?v=' + encodeURIComponent(versione) : '?t=' + Date.now();
@@ -165,6 +245,7 @@ async function caricaDati(versione) {
     }
   }
   if (S.dati) {
+    applicaArbitri();
     const valide = Object.keys(S.dati.competizioni);
     const salvate = [...S.comps].filter(c => valide.includes(c));
     S.comps = new Set(salvate.length ? salvate : valide);
@@ -357,7 +438,7 @@ function cardPartita(p) {
     </div>
     <div class="prob-1x2 num">${seg('p1', '1', m['1X2:1'])}${seg('px', 'X', m['1X2:X'])}${seg('p2', '2', m['1X2:2'])}</div>
     ${topHtml}
-    <div class="attesi-mini num">Gol attesi ${num1(a.gol[0])}–${num1(a.gol[1])} · Corner ${num1(a.corner[0] + a.corner[1])} · Cartellini ${num1(a.cartellini[0] + a.cartellini[1])} · Tiri ${num1(a.tiri[0] + a.tiri[1])}</div>
+    <div class="attesi-mini num">Gol attesi ${num1(a.gol[0])}–${num1(a.gol[1])} · Corner ${num1(a.corner[0] + a.corner[1])} · Cartellini ${num1(a.cartellini[0] + a.cartellini[1])} · Tiri ${num1(a.tiri[0] + a.tiri[1])}${arbitroPartita(p) ? ` · Arbitro ${esc(arbitroPartita(p))}` : ''}</div>
   </button>`;
 }
 
@@ -418,7 +499,7 @@ function renderDettaglio(p) {
   const avvisi = [...p.avv];
   if (S.gruppoDettaglio === 'Cartellini') avvisi.push('Conteggio = numero di cartellini (gialli + rossi). Alcuni bookmaker usano i "punti cartellino": controlla il regolamento. Secondo la verifica è uno dei mercati meno affidabili.');
   if (S.gruppoDettaglio === 'Tiri') avvisi.push('Secondo la verifica, sui tiri le probabilità alte sono un po\' ottimistiche: usale con cautela.');
-  if (S.gruppoDettaglio === 'Parate') avvisi.push('Parate = tiri in porta subiti meno gol subiti (come le conta la maggior parte delle statistiche).');
+  if (S.gruppoDettaglio === 'Parate') avvisi.push('Parate = parate ufficiali del portiere (dato ESPN): non includono i salvataggi sulla linea dei difensori.');
 
   $('#dettaglio').innerHTML = `
     <div class="det-testa">
@@ -433,9 +514,9 @@ function renderDettaglio(p) {
       ${p.avv.map(a => `<div class="avviso">${esc(a)}</div>`).join('')}
       <div class="box"><h3>Valori attesi</h3><table class="tab-attesi">${righe}</table>
         <p style="font-size:12px;color:var(--testo-3);margin:8px 0 0">"media / sub." = media fatti e subiti nelle ultime 10 partite.</p></div>
-      <div class="box"><h3>Forma (dalla più recente)</h3><div class="forma">
-        <div class="forma-riga"><b>${esc(c.c)}</b>${forma(c)}</div>
-        <div class="forma-riga"><b>${esc(o.c)}</b>${forma(o)}</div></div></div>
+      ${boxForma(p, c, o, forma)}
+      ${boxCasaTrasferta(p, c, o)}
+      ${boxArbitro(p)}
       <div class="box">
         <h3>Probabilità e quote</h3>
         <div class="gruppi-mercato">${gruppiPresenti.map(g => `<button class="chip ${g === S.gruppoDettaglio ? 'attivo' : ''}" data-gruppo="${esc(g)}">${esc(g)}</button>`).join('')}</div>
@@ -447,6 +528,78 @@ function renderDettaglio(p) {
         <div id="righeMercati">${righeMercati(p)}</div>
       </div>
     </div>`;
+}
+
+/* -- riquadri forma, casa/trasferta, arbitro */
+function variazione(f, buonoSeAlto) {
+  const d = Math.round((f - 1) * 100);
+  if (Math.abs(d) < 2) return '<span style="color:var(--testo-2)">nella norma</span>';
+  const buono = buonoSeAlto ? d > 0 : d < 0;
+  return `<span class="${buono ? 'scost-ok' : 'scost-ko'}">${d > 0 ? '+' : '−'}${Math.abs(d)}%</span>`;
+}
+function variazioneNeutra(f) {
+  const d = Math.round((f - 1) * 100);
+  if (Math.abs(d) < 2) return '<b>nella media</b>';
+  return `<b>${d > 0 ? '+' : '−'}${Math.abs(d)}%</b> rispetto a un arbitro medio`;
+}
+const fattoreUsato = (s, tipo) => !!S.dati.modello.fattori_usati?.[s]?.[tipo];
+
+function boxForma(p, c, o, pills) {
+  let modello = '';
+  if (fattoreUsato('gol', 'forma') && p.fat?.forma) {
+    const riga = (t, [fa, fd]) => `<div class="forma-riga"><b>${esc(t.c)}</b><span>gol fatti ${variazione(fa, true)} · gol subiti ${variazione(fd, false)}</span></div>`;
+    modello = `<p class="nota">Rendimento delle ultime settimane rispetto al livello abituale della squadra (usato nel calcolo):</p>
+      <div class="forma">${riga(c, p.fat.forma.casa)}${riga(o, p.fat.forma.ospite)}</div>`;
+  } else {
+    const usata = Object.keys(S.dati.statistiche).filter(s => fattoreUsato(s, 'forma')).map(s => S.dati.statistiche[s].toLowerCase());
+    modello = `<p class="nota">Un peso extra alla forma recente peggiora le previsioni di gol ed esito (verificato sulle partite passate), quindi qui è solo informativa${usata.length ? `; viene invece usata, in versione leggera, per ${usata.join(' e ')}` : ''}.</p>`;
+  }
+  return `<div class="box"><h3>Forma recente</h3><div class="forma">
+      <div class="forma-riga"><b>${esc(c.c)}</b>${pills(c)}</div>
+      <div class="forma-riga"><b>${esc(o.c)}</b>${pills(o)}</div></div>${modello}</div>`;
+}
+
+function boxCasaTrasferta(p, c, o) {
+  const stat = ['gol', 'corner', 'cartellini', 'tiri', 'tiri_porta'];
+  const cella = (m, s) => m?.[s] ? `${num1(m[s][0])} <small>/ ${num1(m[s][1])}</small>` : '–';
+  const righe = stat.map(s => `<tr><td class="v num">${cella(c.medie_casa, s)}</td><td class="c">${esc(S.dati.statistiche[s])}</td><td class="v num">${cella(o.medie_trasf, s)}</td></tr>`).join('');
+  let nota = '';
+  if (fattoreUsato('gol', 'casa') && p.fat) {
+    nota = `<p class="nota">Fattore casa di ${esc(c.c)} usato nel calcolo (rispetto a una squadra media che gioca in casa): gol fatti ${variazione(p.fat.casa_att, true)}, gol subiti ${variazione(p.fat.casa_dif, false)}.</p>`;
+  } else {
+    nota = '<p class="nota">Il calcolo usa il vantaggio di giocare in casa medio (uguale per tutte le squadre). Un fattore casa diverso per ogni squadra è stato provato ma peggiora le previsioni: le differenze casa/trasferta delle singole squadre sono in gran parte casuali. Questi numeri sono quindi solo informativi.</p>';
+  }
+  return `<div class="box"><h3>Casa / trasferta</h3>
+    <table class="tab-attesi"><tr><td class="v"><small>${esc(c.c)} in casa</small></td><td class="c"><small>ultime 10 · fatti / subiti</small></td><td class="v"><small>${esc(o.c)} in trasferta</small></td></tr>${righe}</table>${nota}</div>`;
+}
+
+function boxArbitro(p) {
+  const arbitri = S.dati.arbitri || {};
+  const scelto = arbitroScelto(p);
+  const nome = arbitroPartita(p);
+  const info = nome ? arbitri[nome] : null;
+  const usato = fattoreUsato('cartellini', 'arbitro') || fattoreUsato('falli', 'arbitro');
+  let dettagli = '';
+  if (nome && info) {
+    const effetti = Object.entries(info.f || {}).map(([s, f]) => `${esc(S.dati.statistiche[s].toLowerCase())} ${variazioneNeutra(f)}`).join(', ');
+    dettagli = `<p><b>${esc(nome)}</b>: ${info.n} partite nei dati (${info.comp.map(x => esc(S.dati.competizioni[x] || x)).join(', ')}), ultima il ${esc(fmtDataBreve.format(new Date(info.ultima)))}.
+      Media a partita: <b>${num1(info.cart)}</b> cartellini e <b>${num1(info.falli)}</b> falli.${effetti ? ` Effetto stimato: ${effetti}.` : ''}</p>`;
+  } else if (nome) {
+    dettagli = `<p><b>${esc(nome)}</b>: non ho partite di questo arbitro nei dati, quindi il suo effetto è considerato neutro.</p>`;
+  }
+  const ordine = Object.keys(arbitri).sort((a, b) => {
+    const pa = arbitri[a].comp.includes(p.comp) ? 0 : 1, pb = arbitri[b].comp.includes(p.comp) ? 0 : 1;
+    return pa - pb || a.localeCompare(b);
+  });
+  const scelta = p.arb && !scelto
+    ? `<p>Designato: <b>${esc(p.arb)}</b> (fonte ESPN).</p>`
+    : `<div class="riga-filtri"><input class="campo" id="sceltaArbitro" list="listaArbitri" autocomplete="off" placeholder="Scrivi o scegli l'arbitro designato…" value="${esc(scelto || '')}">
+        ${scelto ? '<button class="btn-chiudi" id="togliArbitro">Rimuovi</button>' : ''}</div>
+       <datalist id="listaArbitri">${ordine.map(a => `<option value="${esc(a)}">`).join('')}</datalist>`;
+  return `<div class="box"><h3>Arbitro</h3>${scelta}${dettagli}
+    <p class="nota">${usato
+      ? 'Le probabilità di cartellini e falli tengono conto dell\'arbitro scelto. ESPN non pubblica più le designazioni (le ultime sono di settembre 2026): inseriscilo quando viene annunciato, di solito 1-2 giorni prima della partita.'
+      : 'La verifica sulle partite passate non ha mostrato vantaggi usando l\'arbitro: i suoi dati sono solo informativi.'}</p></div>`;
 }
 
 function righeMercati(p) {
@@ -584,6 +737,16 @@ function renderAffidabilita() {
 }
 
 /* ================================================================ vista Info */
+function fattoriUsatiTesto() {
+  const fu = S.dati?.modello?.fattori_usati;
+  if (!fu) return '';
+  const elenco = tipo => Object.entries(fu).filter(([, v]) => v[tipo]).map(([s]) => S.dati.statistiche[s].toLowerCase());
+  const parti = [['casa', 'fattore casa'], ['forma', 'forma'], ['arbitro', 'arbitro']].map(([t, n]) => {
+    const l = elenco(t);
+    return `${n}: ${l.length ? l.join(', ') : 'nessuna statistica'}`;
+  });
+  return 'Attualmente in uso — ' + parti.join(' · ') + '.';
+}
 function renderInfo() {
   const st = ultimoStato || {};
   const indirizzi = (st.indirizzi || []).map(u => `<div class="link-tel">${esc(u)}</div>`).join('') || '<p>Indirizzo non disponibile.</p>';
@@ -612,7 +775,8 @@ function renderInfo() {
     <div class="box testo"><h3>Come funziona</h3>
       <ul>
         <li><b>Fonte dati:</b> ESPN (calendario, risultati, tiri, tiri in porta, corner, falli, cartellini) per le 8 competizioni più altri 15 campionati usati solo per stimare meglio le squadre straniere e le neopromosse${mod ? ` — ${mod.partite_usate.toLocaleString('it-IT')} partite nel modello` : ''}.</li>
-        <li><b>Modello:</b> per ogni statistica stima la forza in attacco e in difesa di ogni squadra (casa/trasferta), dando più peso alle partite recenti. Gol: Poisson con correzione per i punteggi bassi (Dixon-Coles) e una quota di stima dai tiri in porta. Corner, cartellini, tiri, parate, falli: distribuzione Binomiale Negativa.</li>
+        <li><b>Modello:</b> per ogni statistica stima quanto ogni squadra produce (attacco) e quanto concede (difesa), tenendo conto della forza degli avversari affrontati e dando più peso alle partite recenti. Gol: Poisson con correzione per i punteggi bassi (Dixon-Coles) e una quota di stima dai tiri in porta. Corner, cartellini, tiri, parate, falli: distribuzione Binomiale Negativa.</li>
+        <li><b>Fattori aggiuntivi</b> (usati solo dove la verifica sulle partite passate mostra che migliorano le previsioni): rendimento in casa specifico di ogni squadra, forma delle ultime settimane, arbitro per cartellini e falli. ${fattoriUsatiTesto()}</li>
         <li><b>Quota equa</b> = 1 / probabilità. Se la quota del bookmaker è <b>più alta</b> della quota equa, la scommessa ha valore atteso positivo secondo il modello.</li>
         <li><b>Valore</b> = probabilità × quota − 1. Esempio: 60% a quota 1.85 → +11%.</li>
         <li><b>Quote Sisal ed eplay24:</b> i due siti bloccano la lettura automatica (protezione anti-bot), quindi le quote si inseriscono a mano nel dettaglio partita. ${notaQuote}</li>
@@ -641,6 +805,13 @@ document.addEventListener('click', (ev) => {
   if (tab) return cambiaVista(tab.dataset.vista);
   if (t.closest('#btnAggiorna') || t.closest('#btnAggiorna2')) return avviaAggiornamento();
   if (t.closest('[data-chiudi]')) return chiudiDettaglio();
+  if (t.closest('#togliArbitro')) {
+    const p = S.dati.partite.find(x => x.id === S.aperta);
+    salvaArbitro(p, null);
+    renderDettaglio(p); renderPartite(); renderMigliori();
+    toast('Arbitro rimosso');
+    return;
+  }
 
   const giorno = t.closest('[data-giorno]');
   if (giorno) { S.giorno = giorno.dataset.giorno; renderPartite(); renderMigliori(); return; }
@@ -703,6 +874,15 @@ document.addEventListener('change', (ev) => {
     else { S.ordinaProb = t.checked; LS.set('ordinaProb', t.checked); }
     const p = S.dati.partite.find(x => x.id === S.aperta);
     $('#righeMercati').innerHTML = righeMercati(p);
+  }
+  if (t.id === 'sceltaArbitro') {
+    const p = S.dati.partite.find(x => x.id === S.aperta);
+    salvaArbitro(p, t.value.trim() || null);
+    renderDettaglio(p);
+    renderPartite();
+    renderMigliori();
+    toast(t.value.trim() ? 'Probabilità di cartellini e falli ricalcolate' : 'Arbitro rimosso');
+    return;
   }
   if (t.matches('.q-input input')) {
     const p = S.dati.partite.find(x => x.id === S.aperta);

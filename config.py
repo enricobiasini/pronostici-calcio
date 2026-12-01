@@ -40,20 +40,33 @@ GIORNI_CALENDARIO = 14
 # Ogni quante ore il server aggiorna da solo i dati
 ORE_AUTO_AGGIORNAMENTO = 3
 
-# Parametri del modello per ogni statistica:
-#   emivita = giorni dopo cui una partita pesa la metà
-#   k_squadra = "partite virtuali" di prior verso la media del campionato
+# Parametri del modello per ogni statistica (tarati con taratura.py).
+# Tutti i "k" sono partite virtuali neutre: più sono alti, più il fattore resta vicino alla media.
+#   emivita        = giorni dopo cui una partita pesa la metà
+#   k_squadra      = freno sul livello attacco/difesa della squadra
+#   k_casa         = freno sul fattore casa specifico della squadra (None = non usato)
+#   forma_emivita  = giorni dopo cui una partita pesa la metà nel calcolo della forma
+#   k_forma        = freno sul fattore forma (None = non usato)
+#   k_arbitro      = freno sul fattore arbitro (None = non usato)
+#   peso_tiri_porta (solo gol) = quota del modello gol che arriva dai tiri in porta
+# Taratura 2026-12-01 (26 settimane, 1809 partite di prova, parate ufficiali): il fattore casa
+# specifico peggiora tutte le statistiche; la forma aiuta solo tiri e falli (in versione leggera);
+# l'arbitro aiuta cartellini e falli.
 STATISTICHE = {
-    "gol":      {"nome": "Gol",           "emivita": 200, "k_squadra": 8},
-    "corner":   {"nome": "Corner",        "emivita": 150, "k_squadra": 6},
-    "cartellini": {"nome": "Cartellini",  "emivita": 150, "k_squadra": 15},
-    "tiri":     {"nome": "Tiri",          "emivita": 150, "k_squadra": 4},
-    "tiri_porta": {"nome": "Tiri in porta", "emivita": 150, "k_squadra": 6},
-    "parate":   {"nome": "Parate",        "emivita": 150, "k_squadra": 8},
-    "falli":    {"nome": "Falli",         "emivita": 150, "k_squadra": 5},
+    "gol":        {"nome": "Gol", "emivita": 584, "k_squadra": 3.6, "k_casa": None,
+                   "forma_emivita": 28, "k_forma": None, "k_arbitro": None, "peso_tiri_porta": 0.65},
+    "corner":     {"nome": "Corner", "emivita": 365, "k_squadra": 12, "k_casa": None,
+                   "forma_emivita": 28, "k_forma": None, "k_arbitro": None},
+    "cartellini": {"nome": "Cartellini", "emivita": 300, "k_squadra": 20.4, "k_casa": None,
+                   "forma_emivita": 28, "k_forma": None, "k_arbitro": 10},
+    "tiri":       {"nome": "Tiri", "emivita": 300, "k_squadra": 10.2, "k_casa": None,
+                   "forma_emivita": 35, "k_forma": 30, "k_arbitro": None},
+    "tiri_porta": {"nome": "Tiri in porta", "emivita": 200, "k_squadra": 6, "k_casa": None,
+                   "forma_emivita": 28, "k_forma": None, "k_arbitro": None},
+    "parate":     {"nome": "Parate", "emivita": 320, "k_squadra": 20.4, "k_casa": None,
+                   "forma_emivita": 28, "k_forma": None, "k_arbitro": None},
+    "falli":      {"nome": "Falli", "emivita": 120, "k_squadra": 6, "k_casa": None,
+                   "forma_emivita": 35, "k_forma": 30, "k_arbitro": 10},
 }
-
-# Quota del modello gol che arriva dai tiri in porta (riduce il "rumore" dei gol)
-PESO_TIRI_PORTA_SU_GOL = 0.3
 
 USER_AGENT = "Mozilla/5.0 (app personale statistiche calcio)"

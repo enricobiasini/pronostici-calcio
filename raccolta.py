@@ -200,8 +200,123 @@ def aggiorna_cache(log=print, forza: bool = False) -> None:
             raise RuntimeError("Troppi download falliti: controlla la connessione.")
 
 
+FILE_ARBITRI = "arbitri.json"
+URL_ARBITRI = "https://sports.core.api.espn.com/v2/sports/soccer/leagues/{comp}/events/{id}/competitions/{id}/officials"
+
+
+def _leggi_arbitri() -> dict:
+    try:
+        return json.loads((config.CACHE_DIR / FILE_ARBITRI).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _arbitro_partita(p: dict) -> tuple[str, str | None]:
+    dati = _get_json(URL_ARBITRI.format(comp=p["comp"], id=p["id"]))
+    nome = None
+    if dati:
+        voci = sorted(dati.get("items", []), key=lambda x: x.get("order", 99))
+        if voci:
+            nome = voci[0].get("displayName") or voci[0].get("fullName")
+    return p["comp"] + ":" + p["id"], nome
+
+
+def aggiorna_arbitri(partite: list[dict], log=print) -> None:
+    """Scarica l'arbitro (direttore di gara) delle partite delle competizioni principali.
+    Partite finite: una volta sola (riprovando per qualche giorno se il dato manca).
+    Partite dei prossimi 4 giorni: a ogni aggiornamento, finché l'arbitro non compare."""
+    cache = _leggi_arbitri()
+    ora = datetime.now(timezone.utc)
+    da_fare = []
+    for p in partite:
+        if p["comp"] not in config.COMPETIZIONI or p["stato"] in ("annullata", "rinviata"):
+            continue
+        chiave = p["comp"] + ":" + p["id"]
+        voce = cache.get(chiave)
+        if voce and voce.get("a"):
+            continue
+        data = datetime.fromisoformat(p["data"].replace("Z", "+00:00"))
+        giorni = (ora - data).total_seconds() / 86400
+        if p["stato"] == "finita":
+            if voce is None or giorni < 10:
+                da_fare.append(p)
+        elif -4 <= giorni <= 0.2:
+            da_fare.append(p)
+    if not da_fare:
+        return
+    log(f"Controllo l'arbitro di {len(da_fare)} partite...")
+    trovati = 0
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for chiave, nome in pool.map(lambda p: _arbitro_partita(p), da_fare):
+            cache[chiave] = {"a": nome, "t": ora.isoformat()}
+            trovati += nome is not None
+    config.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = config.CACHE_DIR / (FILE_ARBITRI + ".tmp")
+    tmp.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(config.CACHE_DIR / FILE_ARBITRI)
+    log(f"Arbitri trovati: {trovati} su {len(da_fare)}.")
+
+
+FILE_PARATE = "parate.json"
+URL_STAT_SQUADRA = ("https://sports.core.api.espn.com/v2/sports/soccer/leagues/{comp}/events/{id}"
+                    "/competitions/{id}/competitors/{team}/statistics")
+
+
+def _leggi_parate() -> dict:
+    try:
+        return json.loads((config.CACHE_DIR / FILE_PARATE).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _parate_squadra(p: dict, team: str) -> float | None:
+    dati = _get_json(URL_STAT_SQUADRA.format(comp=p["comp"], id=p["id"], team=team))
+    if not dati:
+        return None
+    for cat in dati.get("splits", {}).get("categories", []):
+        if cat.get("name") == "goalKeeping":
+            for s in cat.get("stats", []):
+                if s.get("name") == "saves" and s.get("value") is not None:
+                    return float(s["value"])
+    return None
+
+
+def _parate_partita(p: dict):
+    return p["comp"] + ":" + p["id"], _parate_squadra(p, p["casa"]["id"]), _parate_squadra(p, p["ospite"]["id"])
+
+
+def aggiorna_parate(partite: list[dict], log=print) -> None:
+    """Parate ufficiali del portiere (non "tiri in porta - gol": esclude i salvataggi sulla linea
+    dei difensori e tiene conto degli autogol) per le partite delle competizioni principali."""
+    cache = _leggi_parate()
+    ora = datetime.now(timezone.utc)
+    da_fare = []
+    for p in partite:
+        if p["comp"] not in config.COMPETIZIONI or p["stato"] != "finita":
+            continue
+        voce = cache.get(p["comp"] + ":" + p["id"])
+        if voce and voce.get("c") is not None and voce.get("o") is not None:
+            continue
+        giorni = (ora - datetime.fromisoformat(p["data"].replace("Z", "+00:00"))).total_seconds() / 86400
+        if voce is None or giorni < 5:  # se il dato manca, riprova per qualche giorno
+            da_fare.append(p)
+    if not da_fare:
+        return
+    log(f"Scarico le parate ufficiali di {len(da_fare)} partite...")
+    trovate = 0
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for chiave, c, o in pool.map(_parate_partita, da_fare):
+            cache[chiave] = {"c": c, "o": o, "t": ora.isoformat()}
+            trovate += c is not None and o is not None
+    config.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = config.CACHE_DIR / (FILE_PARATE + ".tmp")
+    tmp.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(config.CACHE_DIR / FILE_PARATE)
+    log(f"Parate ufficiali trovate: {trovate} su {len(da_fare)}.")
+
+
 def carica_partite() -> list[dict]:
-    """Restituisce tutte le partite in cache, senza duplicati, ordinate per data."""
+    """Restituisce tutte le partite in cache, senza duplicati, ordinate per data (con l'arbitro, se noto)."""
     viste: dict[str, dict] = {}
     for cartella in sorted(config.CACHE_DIR.glob("*")):
         if not cartella.is_dir():
@@ -212,11 +327,24 @@ def carica_partite() -> list[dict]:
                     viste[p["comp"] + ":" + p["id"]] = p
             except Exception:
                 continue
+    for chiave, voce in _leggi_arbitri().items():
+        if chiave in viste and voce.get("a"):
+            viste[chiave]["arbitro"] = voce["a"]
+    # parate ufficiali al posto della stima "tiri in porta subiti - gol subiti"
+    for chiave, voce in _leggi_parate().items():
+        p = viste.get(chiave)
+        if p and "stat_casa" in p and voce.get("c") is not None and voce.get("o") is not None:
+            p["stat_casa"]["parate"] = voce["c"]
+            p["stat_ospite"]["parate"] = voce["o"]
+            p["parate_ufficiali"] = True
     return sorted(viste.values(), key=lambda p: p["data"])
 
 
 if __name__ == "__main__":
     t0 = time.time()
     aggiorna_cache()
+    aggiorna_arbitri(carica_partite())
+    aggiorna_parate(carica_partite())
     ps = carica_partite()
-    print(f"Partite totali: {len(ps)} in {time.time() - t0:.1f}s")
+    print(f"Partite totali: {len(ps)}, con arbitro: {sum('arbitro' in p for p in ps)}, "
+          f"con parate ufficiali: {sum(bool(p.get('parate_ufficiali')) for p in ps)} in {time.time() - t0:.1f}s")
