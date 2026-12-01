@@ -273,7 +273,9 @@ function renderGiorni(contenitore, giorni) {
       <small>${esc(nome)}</small><b>${esc(fmtGiornoCorto.format(d))}</b><small>${lista.length} partite</small></button>`;
   }).join('');
   const att = contenitore.querySelector('.attivo');
-  if (att) contenitore.scrollLeft = Math.max(0, att.offsetLeft - contenitore.clientWidth / 2 + att.clientWidth / 2);
+  // centra il giorno scelto (solo se la barra è visibile: da nascosta la larghezza è 0)
+  if (att && contenitore.clientWidth > 0) contenitore.scrollLeft = Math.max(0, att.offsetLeft - contenitore.clientWidth / 2 + att.clientWidth / 2);
+  else contenitore.scrollLeft = 0;
 }
 
 function renderChipsComp(contenitore) {
@@ -724,10 +726,14 @@ document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') chiudiDe
 window.addEventListener('popstate', () => { if (S.aperta) chiudiDettaglio(true); });
 
 async function avvio() {
-  try {
-    const r = await fetch('api/stato', { cache: 'no-store' });
-    S.statico = !r.ok || !(r.headers.get('content-type') || '').includes('json');
-  } catch { S.statico = true; }
+  if (location.hostname.endsWith('github.io')) {
+    S.statico = true;
+  } else {
+    try {
+      const r = await fetch('api/stato', { cache: 'no-store' });
+      S.statico = !r.ok || !(r.headers.get('content-type') || '').includes('json');
+    } catch { S.statico = true; }
+  }
   if (S.statico) {
     await controllaStatoStatico();
   } else {
