@@ -46,6 +46,8 @@ jobs:
           mkdir -p _site/data
           cp -r web/* _site/
           cp data/pronostici.json data/affidabilita.json data/stato.json _site/data/
+          # numero di versione: il browser riscarica app.js e stile.css a ogni pubblicazione
+          sed -i "s/__VER__/${{ github.run_id }}/g" _site/index.html
 
       - uses: actions/upload-pages-artifact@v5
         with:
