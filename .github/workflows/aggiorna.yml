@@ -38,8 +38,9 @@ jobs:
           key: dati-${{ github.run_id }}
           restore-keys: dati-
 
+      # quando cambia il codice (push) rifà subito anche la verifica dell'affidabilità
       - name: Scarica dati e calcola pronostici
-        run: python aggiorna.py
+        run: python aggiorna.py ${{ github.event_name == 'push' && '--verifica' || '' }}
 
       - name: Prepara il sito
         run: |
