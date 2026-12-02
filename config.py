@@ -40,6 +40,11 @@ GIORNI_CALENDARIO = 14
 # Ogni quante ore il server aggiorna da solo i dati
 ORE_AUTO_AGGIORNAMENTO = 3
 
+# Quote di mercato (football-data.co.uk) combinate con il modello per esito e gol.
+# Verifica 2026-12-02 su 1528 partite di campionato (taratura.py --mercato): 90% quota media
+# dei bookmaker + 10% modello è la combinazione più precisa su 1X2, Under/Over, Goal/No Goal.
+MERCATO = {"fonte": "media", "peso": 0.9}
+
 # Parametri del modello per ogni statistica (tarati con taratura.py).
 # Tutti i "k" sono partite virtuali neutre: più sono alti, più il fattore resta vicino alla media.
 #   emivita        = giorni dopo cui una partita pesa la metà

@@ -438,7 +438,7 @@ function cardPartita(p) {
     </div>
     <div class="prob-1x2 num">${seg('p1', '1', m['1X2:1'])}${seg('px', 'X', m['1X2:X'])}${seg('p2', '2', m['1X2:2'])}</div>
     ${topHtml}
-    <div class="attesi-mini num">Gol attesi ${num1(a.gol[0])}–${num1(a.gol[1])} · Corner ${num1(a.corner[0] + a.corner[1])} · Cartellini ${num1(a.cartellini[0] + a.cartellini[1])} · Tiri ${num1(a.tiri[0] + a.tiri[1])}${arbitroPartita(p) ? ` · Arbitro ${esc(arbitroPartita(p))}` : ''}</div>
+    <div class="attesi-mini num">Gol attesi ${num1(a.gol[0])}–${num1(a.gol[1])} · Corner ${num1(a.corner[0] + a.corner[1])} · Cartellini ${num1(a.cartellini[0] + a.cartellini[1])} · Tiri ${num1(a.tiri[0] + a.tiri[1])}${arbitroPartita(p) ? ` · Arbitro ${esc(arbitroPartita(p))}` : ''}${p.mq ? ' · con quote di mercato' : ''}</div>
   </button>`;
 }
 
@@ -512,6 +512,7 @@ function renderDettaglio(p) {
     </div>
     <div class="det-corpo">
       ${p.avv.map(a => `<div class="avviso">${esc(a)}</div>`).join('')}
+      ${boxMercato(p)}
       <div class="box"><h3>Valori attesi</h3><table class="tab-attesi">${righe}</table>
         <p style="font-size:12px;color:var(--testo-3);margin:8px 0 0">"media / sub." = media fatti e subiti nelle ultime 10 partite.</p></div>
       ${boxForma(p, c, o, forma)}
@@ -528,6 +529,47 @@ function renderDettaglio(p) {
         <div id="righeMercati">${righeMercati(p)}</div>
       </div>
     </div>`;
+}
+
+/* -- riquadro quote di mercato */
+const INDICE_MERCATO = { '1X2:1': 0, '1X2:X': 1, '1X2:2': 2, 'OU:O:2.5': 3, 'OU:U:2.5': 4 };
+const COPPE = ['uefa.champions', 'uefa.europa'];
+
+function boxMercato(p) {
+  if (!p.mq) {
+    const testo = COPPE.includes(p.comp)
+      ? 'Per Champions ed Europa League non ci sono quote di mercato gratuite: probabilità di esito e gol solo dal modello statistico.'
+      : 'Quote di mercato non ancora disponibili per questa partita (di solito escono 2-4 giorni prima): per ora probabilità solo dal modello statistico.';
+    return `<div class="box"><h3>Quote di mercato</h3><p class="nota" style="margin:0">${testo}</p></div>`;
+  }
+  const mq = p.mq;
+  const m = Object.fromEntries(p.m);
+  const voci = [['1', '1X2:1'], ['X', '1X2:X'], ['2', '1X2:2'], ['Over 2.5', 'OU:O:2.5'], ['Under 2.5', 'OU:U:2.5']];
+  const prob = (arr, i) => {
+    if (i < 3) return arr[i];
+    if (arr[3] == null) return null;
+    return i === 3 ? arr[3] : 1 - arr[3];
+  };
+  const q = v => (v ? v.toFixed(2) : '–');
+  const righe = voci.map(([nome, k], i) => `<tr>
+      <td>${nome}</td><td class="num">${q(mq.media[i])}</td><td class="num">${q(mq.max[i])}</td><td class="num solo-desktop">${q(mq.betfair[i])}</td>
+      <td class="num">${prob(mq.pm, i) == null ? '–' : pct(prob(mq.pm, i))}</td><td class="num">${pct(prob(mq.pmod, i))}</td>
+      <td class="num"><b>${m[k] != null ? pct(m[k]) : '–'}</b></td></tr>`).join('');
+  const nomi = ['1', 'X', '2'];
+  let scarto = 0, quale = 0;
+  for (let i = 0; i < 3; i++) {
+    const d = Math.abs(mq.pmod[i] - mq.pm[i]);
+    if (d > scarto) { scarto = d; quale = i; }
+  }
+  // soglia 15 punti: scatta in circa il 6% delle partite; in quei casi il mercato è stato molto più preciso del modello
+  const allarme = scarto >= 0.15
+    ? `<div class="avviso" style="margin-top:10px">Modello statistico e mercato sono molto in disaccordo (esito ${nomi[quale]}: modello ${pct(mq.pmod[quale])}, mercato ${pct(mq.pm[quale])}). In casi così, nelle partite passate il mercato ha avuto ragione molto più spesso: di solito sa qualcosa che i dati non dicono (infortuni, squalifiche, formazioni, motivazioni). Le probabilità finali seguono già il mercato; controlla le notizie prima di giocare.</div>`
+    : '';
+  const peso = Math.round((S.dati.modello.mercato?.peso ?? 0.9) * 100);
+  return `<div class="box"><h3>Quote di mercato</h3>
+    <table class="dati"><tr><th>Esito</th><th>Media</th><th>Migliore</th><th class="solo-desktop">Betfair</th><th>Mercato</th><th>Modello</th><th>Finale</th></tr>${righe}</table>
+    ${allarme}
+    <p class="nota">Le probabilità finali di esito e gol usano per il ${peso}% il mercato (quota media dei bookmaker, senza margine) e per il ${100 - peso}% il modello statistico: nella verifica su circa 1.500 partite è la combinazione più precisa. Quote rilevate da football-data.co.uk 1-2 volte a settimana: nel frattempo possono essere cambiate.</p></div>`;
 }
 
 /* -- riquadri forma, casa/trasferta, arbitro */
@@ -636,7 +678,7 @@ function rigaMercato(p, k, pr, info) {
   return `<div class="mercato ${conInput ? 'con-quote' : ''} ${apribile ? 'apribile' : ''}" data-k="${esc(k)}">
     <div class="m-nome">${esc(info.l)}${esito}${apribile ? ' <span class="matita" aria-hidden="true">✎</span>' : ''}</div>
     <div class="m-prob num"><span>${pct(pr)}</span><div class="bar"><i style="width:${(pr * 100).toFixed(1)}%"></i></div></div>
-    <div class="m-equa num">${quotaEqua(pr)}<small>q. equa</small></div>
+    <div class="m-equa num">${quotaEqua(pr)}<small>q. equa</small>${p.mq && k in INDICE_MERCATO && p.mq.media[INDICE_MERCATO[k]] ? `<small title="Quota media dei bookmaker">media ${p.mq.media[INDICE_MERCATO[k]].toFixed(2)}</small>` : ''}</div>
     ${inputs}
   </div>`;
 }
@@ -776,6 +818,7 @@ function renderInfo() {
       <ul>
         <li><b>Fonte dati:</b> ESPN (calendario, risultati, tiri, tiri in porta, corner, falli, cartellini) per le 8 competizioni più altri 15 campionati usati solo per stimare meglio le squadre straniere e le neopromosse${mod ? ` — ${mod.partite_usate.toLocaleString('it-IT')} partite nel modello` : ''}.</li>
         <li><b>Modello:</b> per ogni statistica stima quanto ogni squadra produce (attacco) e quanto concede (difesa), tenendo conto della forza degli avversari affrontati e dando più peso alle partite recenti. Gol: Poisson con correzione per i punteggi bassi (Dixon-Coles) e una quota di stima dai tiri in porta. Corner, cartellini, tiri, parate, falli: distribuzione Binomiale Negativa.</li>
+        <li><b>Quote di mercato:</b> per i campionati (non per le coppe europee) le quote medie dei bookmaker rilevate da football-data.co.uk vengono combinate con il modello: ${Math.round((S.dati?.modello?.mercato?.peso ?? 0.9) * 100)}% mercato e il resto modello per esito e gol, la combinazione più precisa nella verifica sulle partite passate. Gli altri mercati gol (multigol, goal/no goal, risultato esatto) vengono ricalcolati di conseguenza.</li>
         <li><b>Fattori aggiuntivi</b> (usati solo dove la verifica sulle partite passate mostra che migliorano le previsioni): rendimento in casa specifico di ogni squadra, forma delle ultime settimane, arbitro per cartellini e falli. ${fattoriUsatiTesto()}</li>
         <li><b>Quota equa</b> = 1 / probabilità. Se la quota del bookmaker è <b>più alta</b> della quota equa, la scommessa ha valore atteso positivo secondo il modello.</li>
         <li><b>Valore</b> = probabilità × quota − 1. Esempio: 60% a quota 1.85 → +11%.</li>

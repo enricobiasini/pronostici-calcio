@@ -196,6 +196,7 @@ main { max-width: 980px; margin: 0 auto; padding: 12px 16px 32px; }
 
 .forma { display: grid; grid-template-columns: 1fr; gap: 8px; }
 .nota { font-size: 12px; color: var(--testo-3); margin: 10px 0 0; }
+@media (max-width: 719px) { .solo-desktop { display: none; } table.dati th, table.dati td { padding: 6px 3px; } }
 .box p { margin: 8px 0 0; font-size: 14px; }
 .campo { flex: 1 1 200px; min-width: 0; padding: 8px 12px; border-radius: 10px; border: 1px solid var(--bordo); background: var(--carta-2); }
 .forma-riga { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }

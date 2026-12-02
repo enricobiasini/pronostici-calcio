@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 import config
 import modello
+import quote_mercato
 import raccolta
 from modello import parse_data
 
@@ -98,7 +99,7 @@ def _info_squadre(partite: list[dict], ids: set[str]) -> dict:
     return out
 
 
-def genera_pronostici(partite: list[dict], ora: datetime) -> dict:
+def genera_pronostici(partite: list[dict], ora: datetime, quote: dict | None = None) -> dict:
     cutoff = modello.mezzanotte_roma_utc(ora)
     M = modello.Modello(partite, cutoff)
     fine = cutoff + timedelta(days=config.GIORNI_CALENDARIO + 1)
@@ -110,7 +111,8 @@ def genera_pronostici(partite: list[dict], ora: datetime) -> dict:
         d = parse_data(p["data"])
         if not (cutoff <= d < fine):
             continue
-        prev = M.prevedi(p)
+        q = (quote or {}).get(p["comp"] + ":" + p["id"])
+        prev = M.prevedi(p, mercato=q["prob"] if q else None)
         r = {
             "id": p["id"], "comp": p["comp"], "data": p["data"], "stato": p["stato"],
             "casa": p["casa"]["id"], "ospite": p["ospite"]["id"],
@@ -121,6 +123,10 @@ def genera_pronostici(partite: list[dict], ora: datetime) -> dict:
             r["ab"] = prev["base_arbitro"]  # valori senza arbitro: l'app li ricalcola con l'arbitro scelto
         if prev["arbitro"]:
             r["arb"] = prev["arbitro"]
+        if q and prev["mercato"]:
+            # quote di mercato: [1, X, 2, Over 2.5, Under 2.5] per media, migliore, Bet365, Betfair
+            r["mq"] = {"media": q["media"], "max": q["max"], "bet365": q["bet365"], "betfair": q["betfair"],
+                       "pm": q["prob"]["1X2"] + [q["prob"].get("over25")], "pmod": prev["mercato"]["pmod"]}
         if p.get("gol_casa") is not None:
             r["gc"], r["go"] = int(p["gol_casa"]), int(p["gol_ospite"])
         if p["stato"] == "finita" and "stat_casa" in p:
@@ -140,6 +146,7 @@ def genera_pronostici(partite: list[dict], ora: datetime) -> dict:
         "statistiche": {k: v["nome"] for k, v in config.STATISTICHE.items()},
         "modello": {
             "rho": M.rho,
+            "mercato": config.MERCATO,
             "dispersione": {s: round(P.inv_r, 5) for s, P in M.par.items()},
             "partite_usate": len(M.giocate),
             "fattori_usati": {s: {"casa": bool(c.get("k_casa")), "forma": bool(c.get("k_forma")), "arbitro": bool(c.get("k_arbitro"))}
@@ -151,7 +158,8 @@ def genera_pronostici(partite: list[dict], ora: datetime) -> dict:
     }
 
 
-def valuta_affidabilita(partite: list[dict], ora: datetime, settimane: int = 8, log=print) -> dict:
+def valuta_affidabilita(partite: list[dict], ora: datetime, settimane: int = 8, log=print,
+                        quote: dict | None = None) -> dict:
     """Verifica a posteriori: per ogni settimana passata stima il modello SOLO con i dati
     precedenti e confronta le previsioni con quello che è successo davvero."""
     cut_oggi = modello.mezzanotte_roma_utc(ora)
@@ -176,7 +184,8 @@ def valuta_affidabilita(partite: list[dict], ora: datetime, settimane: int = 8, 
                 and not p.get("tempi_suppl") and "stat_casa" in p
                 and cut <= parse_data(p["data"]) < cut + timedelta(days=7)]
         for p in test:
-            prev = M.prevedi(p)
+            q = (quote or {}).get(p["comp"] + ":" + p["id"])
+            prev = M.prevedi(p, mercato=q["prob"] if q else None)
             mercati = prev["mercati"]
             pm = {k: pr for k, g, s, l, pr in mercati}
             hg, ag = p["gol_casa"], p["gol_ospite"]
@@ -267,9 +276,14 @@ def esegui(log=print, verifica: bool | None = None, scarica: bool = True) -> Non
         raccolta.aggiorna_cache(log=log)
         raccolta.aggiorna_arbitri(raccolta.carica_partite(), log=log)
         raccolta.aggiorna_parate(raccolta.carica_partite(), log=log)
+        try:
+            quote_mercato.aggiorna(log=log)
+        except Exception as e:  # le quote sono un di più: senza, si usa solo il modello
+            log(f"Quote di mercato non disponibili: {e}")
     partite = raccolta.carica_partite()
     log(f"{len(partite)} partite in archivio. Calcolo i pronostici...")
-    pron = genera_pronostici(partite, ora)
+    quote = quote_mercato.abbina(partite)
+    pron = genera_pronostici(partite, ora, quote)
     _scrivi("pronostici.json", pron)
     log(f"Pronostici calcolati per {len(pron['partite'])} partite.")
 
@@ -284,7 +298,7 @@ def esegui(log=print, verifica: bool | None = None, scarica: bool = True) -> Non
                 pass
     if verifica:
         log("Verifico l'affidabilità del modello sulle ultime settimane...")
-        _scrivi("affidabilita.json", valuta_affidabilita(partite, ora, log=log))
+        _scrivi("affidabilita.json", valuta_affidabilita(partite, ora, log=log, quote=quote))
     # file piccolo che il sito online controlla per sapere se ci sono dati nuovi
     _scrivi("stato.json", {"generato": pron["generato"], "partite": len(pron["partite"])})
     log(f"Fatto in {time.time() - t0:.0f} secondi.")

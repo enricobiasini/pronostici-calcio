@@ -14,9 +14,11 @@ Uso:  python taratura.py                  (tutte le statistiche, scrive data/tar
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import time
+from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -237,5 +239,77 @@ def main_raffina():
         print(f"  {s:12s} {json.dumps({k: v for k, v in c.items() if k != 'nome'})}")
 
 
+# ---------------------------------------------------------------- verifica con le quote di mercato
+PESI_MERCATO = (0.0, 0.25, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)
+_QUOTE = {}
+
+
+def _valuta_mercato(i):
+    import quote_mercato
+    global _QUOTE
+    if not _GIOCATE:
+        _prepara()
+    if not _QUOTE:
+        _QUOTE = quote_mercato.abbina(raccolta.carica_partite())
+    cut = _CUTOFF[i]
+    giocate = [p for p in _GIOCATE if p["_t"] < cut]
+    M = modello.Modello(None, cut, stats=["gol"], giocate=giocate)
+    ris = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0, 0])  # (fonte, peso) -> ll 1X2, ll O/U, ll GG, ll risultato, n
+    for p in _TEST[cut]:
+        q = _QUOTE.get(p["comp"] + ":" + p["id"])
+        if not q:
+            continue
+        hg, ag = int(p["gol_casa"]), int(p["gol_ospite"])
+        esito = 0 if hg > ag else (1 if hg == ag else 2)
+        over, gg = hg + ag > 2.5, hg > 0 and ag > 0
+        lh, la = M.attesi("gol", p)
+        pb_mod = modello.probabilita_base(M.matrice_gol(lh, la))
+        for fonte in ("media", "betfair"):
+            quote = q[fonte] if all(q[fonte][:3]) else q["media"]
+            pm = quote_mercato._probabilita(quote)
+            if "1X2" not in pm:
+                continue
+            for w in PESI_MERCATO:
+                t1x2 = modello.combina(pb_mod["1X2"], pm["1X2"], w)
+                tov = None
+                if "over25" in pm:
+                    tov = modello.combina([pb_mod["over25"], 1 - pb_mod["over25"]], [pm["over25"], 1 - pm["over25"]], w)[0]
+                if w == 0:
+                    lh2, la2 = lh, la
+                else:
+                    lh2, la2 = modello.lambda_da_probabilita(t1x2, tov, M.rho, lh, la)
+                Mx = M.matrice_gol(lh2, la2)
+                if w > 0 and "--senza-adatta" not in sys.argv:
+                    Mx = modello.adatta_1x2(Mx, t1x2)
+                pb = modello.probabilita_base(Mx)
+                r = ris[(fonte, w)]
+                r[0] -= math.log(max(pb["1X2"][esito], 1e-9))
+                r[1] -= math.log(max(pb["over25"] if over else 1 - pb["over25"], 1e-9))
+                r[2] -= math.log(max(pb["gg"] if gg else 1 - pb["gg"], 1e-9))
+                r[3] -= math.log(max(Mx[min(hg, 10)][min(ag, 10)], 1e-9))
+                r[4] += 1
+    return dict(ris)
+
+
+def main_mercato():
+    _prepara()
+    tot = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0, 0])
+    with ProcessPoolExecutor(max_workers=max(2, (os.cpu_count() or 4) - 1)) as pool:
+        for ris in pool.map(_valuta_mercato, range(len(_CUTOFF))):
+            for k, v in ris.items():
+                for j in range(5):
+                    tot[k][j] += v[j]
+    print(f"{len(_CUTOFF)} settimane di prova. Più basso = previsioni migliori.")
+    print(f"{'fonte':8s} {'peso':>5s} {'partite':>8s} {'1X2':>8s} {'U/O 2.5':>8s} {'GG/NG':>8s} {'risultato':>10s}")
+    righe = []
+    for (fonte, w), v in sorted(tot.items()):
+        n = v[4]
+        righe.append({"fonte": fonte, "peso": w, "n": n, "1x2": v[0] / n, "ou25": v[1] / n, "gg": v[2] / n, "risultato": v[3] / n})
+        print(f"{fonte:8s} {w:5.2f} {n:8d} {v[0]/n:8.4f} {v[1]/n:8.4f} {v[2]/n:8.4f} {v[3]/n:10.4f}")
+    (config.DATA_DIR / "taratura_mercato.json").write_text(json.dumps(righe, indent=1), encoding="utf-8")
+
+
 if __name__ == "__main__":
+    if "--mercato" in sys.argv:
+        sys.exit(main_mercato())
     sys.exit(main_raffina() if "--raffina" in sys.argv else main())

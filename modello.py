@@ -437,15 +437,31 @@ class Modello:
         return [[v / tot for v in riga] for riga in M]
 
     # -- previsione completa di una partita
-    def prevedi(self, p: dict, arbitro: str | None = None) -> dict:
+    def prevedi(self, p: dict, arbitro: str | None = None, mercato: dict | None = None) -> dict:
+        """mercato: probabilità implicite nelle quote dei bookmaker {"1X2": [..], "over25": x} (facoltativo)."""
         arbitro = arbitro or p.get("arbitro")
         mercati: list[list] = []
         attesi = {}
         base_arbitro = {}
 
         lh, la = self.attesi("gol", p)
+        info_mercato = None
+        t1x2 = None
+        peso = config.MERCATO["peso"]
+        if mercato and "1X2" in mercato and peso > 0:
+            pb = probabilita_base(self.matrice_gol(lh, la))
+            t1x2 = combina(pb["1X2"], mercato["1X2"], peso)
+            tov = None
+            if "over25" in mercato:
+                tov = combina([pb["over25"], 1 - pb["over25"]], [mercato["over25"], 1 - mercato["over25"]], peso)[0]
+            info_mercato = {"pmod": [round(x, 4) for x in pb["1X2"]] + [round(pb["over25"], 4)],
+                            "lmod": [round(lh, 3), round(la, 3)]}
+            lh, la = lambda_da_probabilita(t1x2, tov, self.rho, lh, la)
         attesi["gol"] = [round(lh, 3), round(la, 3)]
-        mercati += mercati_gol(self.matrice_gol(lh, la))
+        matrice = self.matrice_gol(lh, la)
+        if t1x2:
+            matrice = adatta_1x2(matrice, t1x2)
+        mercati += mercati_gol(matrice)
 
         for s in STATS:
             if s == "gol":
@@ -475,7 +491,90 @@ class Modello:
             },
         }
         return {"attesi": attesi, "mercati": mercati, "avvisi": avvisi, "arbitro": arbitro,
-                "base_arbitro": base_arbitro, "fattori": fattori}
+                "base_arbitro": base_arbitro, "fattori": fattori, "mercato": info_mercato}
+
+
+# ---------------------------------------------------------------- combinazione con le quote di mercato
+
+def matrice_dc(lh: float, la: float, rho: float, n: int = 10):
+    ph, pa = pmf_poisson(lh, n), pmf_poisson(la, n)
+    M = [[ph[i] * pa[j] * _tau(i, j, lh, la, rho) for j in range(n + 1)] for i in range(n + 1)]
+    tot = sum(map(sum, M))
+    return [[v / tot for v in riga] for riga in M]
+
+
+def probabilita_base(M) -> dict:
+    """1X2, Over 2.5 e Goal dalla matrice dei risultati."""
+    n = len(M)
+    p1 = px = over = gg = 0.0
+    for i in range(n):
+        for j in range(n):
+            v = M[i][j]
+            if i > j:
+                p1 += v
+            elif i == j:
+                px += v
+            if i + j >= 3:
+                over += v
+            if i > 0 and j > 0:
+                gg += v
+    return {"1X2": [p1, px, 1 - p1 - px], "over25": over, "gg": gg}
+
+
+def combina(p_mod: list[float], p_merc: list[float], peso_mercato: float) -> list[float]:
+    """Media geometrica pesata (pooling log-lineare) di due distribuzioni di probabilità."""
+    if peso_mercato <= 0:
+        return list(p_mod)
+    if peso_mercato >= 1:
+        return list(p_merc)
+    v = [max(a, 1e-9) ** (1 - peso_mercato) * max(b, 1e-9) ** peso_mercato for a, b in zip(p_mod, p_merc)]
+    s = sum(v)
+    return [x / s for x in v]
+
+
+def lambda_da_probabilita(obiettivo_1x2: list[float], obiettivo_over: float | None, rho: float,
+                          lh: float, la: float, iterazioni: int = 12) -> tuple[float, float]:
+    """Gol attesi (casa, ospite) che riproducono al meglio 1X2 e Over 2.5 obiettivo
+    (minimi quadrati con Gauss-Newton su log-lambda)."""
+    def residui(a, b):
+        pb = probabilita_base(matrice_dc(math.exp(a), math.exp(b), rho))
+        r = [pb["1X2"][0] - obiettivo_1x2[0], pb["1X2"][2] - obiettivo_1x2[2]]
+        if obiettivo_over is not None:
+            r.append(pb["over25"] - obiettivo_over)
+        return r
+
+    a, b = math.log(max(lh, 0.05)), math.log(max(la, 0.05))
+    eps = 1e-4
+    for _ in range(iterazioni):
+        r0 = residui(a, b)
+        ra, rb = residui(a + eps, b), residui(a, b + eps)
+        ja = [(x - y) / eps for x, y in zip(ra, r0)]
+        jb = [(x - y) / eps for x, y in zip(rb, r0)]
+        # equazioni normali 2x2
+        saa = sum(x * x for x in ja) + 1e-9
+        sbb = sum(x * x for x in jb) + 1e-9
+        sab = sum(x * y for x, y in zip(ja, jb))
+        ga = sum(x * y for x, y in zip(ja, r0))
+        gb = sum(x * y for x, y in zip(jb, r0))
+        det = saa * sbb - sab * sab
+        if abs(det) < 1e-14:
+            break
+        da = -(sbb * ga - sab * gb) / det
+        db = -(saa * gb - sab * ga) / det
+        da, db = max(-1.0, min(1.0, da)), max(-1.0, min(1.0, db))
+        a, b = a + da, b + db
+        if abs(da) < 1e-5 and abs(db) < 1e-5:
+            break
+    return math.exp(a), math.exp(b)
+
+
+def adatta_1x2(M, obiettivo_1x2: list[float]):
+    """Riscala i risultati vittoria casa / pareggio / vittoria ospite perché l'1X2 coincida
+    esattamente con l'obiettivo (il modello a due parametri sottostima un po' i pareggi)."""
+    pb = probabilita_base(M)["1X2"]
+    f = [t / max(p, 1e-9) for t, p in zip(obiettivo_1x2, pb)]
+    n = len(M)
+    return [[M[i][j] * (f[0] if i > j else f[1] if i == j else f[2]) for j in range(n)] for i in range(n)]
 
 
 def _tau(x, y, lh, la, rho):
